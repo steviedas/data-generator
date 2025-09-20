@@ -2,6 +2,7 @@ from __future__ import annotations
 import pandas as pd
 import numpy as np
 import json
+import re
 from dateutil import parser as dateparser
 from .detectors import is_email, is_phone, looks_like_name, is_postcode
 
@@ -15,8 +16,6 @@ def _infer_col_type(series: pd.Series) -> str:
         return "int"
     if pd.api.types.is_float_dtype(series):
         return "float"
-    # dates?
-    # try parse a sample
     sample = s.sample(min(len(s), 50), random_state=42).astype(str)
     dates_parsed = 0
     for v in sample:
@@ -27,7 +26,6 @@ def _infer_col_type(series: pd.Series) -> str:
             pass
     if dates_parsed >= max(5, 0.6 * len(sample)):
         return "date"
-    # strings / categoricals
     nunique = s.nunique(dropna=True)
     if nunique <= max(20, 0.05 * len(s)):
         return "categorical"
@@ -47,6 +45,16 @@ def _string_role(series: pd.Series) -> str | None:
     if sample.map(is_postcode).mean() > 0.5:
         return "postcode"
     return None
+
+def _looks_like_free_text(series: pd.Series) -> bool:
+    s = series.dropna().astype(str)
+    if s.empty:
+        return False
+    sample = s.sample(min(200, len(s)), random_state=777)
+    avg_len = sample.str.len().mean()
+    punct = sample.str.contains(r"[.!?;]", regex=True).mean()
+    words_per = sample.str.split().map(len).mean()
+    return (avg_len > 20) and (punct > 0.2 or words_per >= 5)
 
 def _weekday_dist(dts: pd.Series) -> list[float]:
     counts = dts.dt.weekday.value_counts().reindex(range(7), fill_value=0).sort_index()
@@ -84,8 +92,9 @@ def profile_df(df: pd.DataFrame) -> dict:
                     "weekday_probs": _weekday_dist(dts),
                 })
         elif col_type == "string":
-            # role detection and length stats
             role = _string_role(s)
+            if role is None and _looks_like_free_text(s):
+                role = "free_text"
             lengths = s.dropna().astype(str).str.len()
             col_prof.update({
                 "role": role,

@@ -6,31 +6,6 @@ from typing import Any, Dict, List, Optional
 class ConstraintError(Exception):
     pass
 
-# Schema:
-# {
-#   "columns": {
-#       "age": {"range": {"min": 0, "max": 120}, "unique": false},
-#       "postcode": {"regex": "^[A-Z]{1,2}\\d[A-Z\\d]?\\s*\\d[A-Z]{2}$"},
-#       "email": {"unique": true}
-#   },
-#   "composite_unique": [["first_name","last_name","dob"]],
-#   "modes": {"numeric_range": "clip|resample"}  # optional, defaults to "clip"
-# }
-#
-# Notes:
-# - We intentionally keep this DSL minimal & explicit.
-# - "range" may specify min and/or max. We handle ints and floats.
-# - "regex" applies to string-like columns. If value doesn't match, we resample (if we have observed values)
-#   or attempt to minimally fix by retry_callback if provided by generator.
-# - Uniqueness: handled after initial sampling; we either mutate slightly or resample duplicates.
-#
-# This module provides:
-#   load_constraints(path) -> dict
-#   validate_constraints(schema, df_columns) -> None (raises on error)
-#   get_column_constraints(schema, col) -> dict
-#   get_composite_uniques(schema) -> list[list[str]]
-#   get_mode(schema, key, default) -> str
-
 def load_constraints(path: Optional[str]) -> Optional[Dict[str, Any]]:
     if path is None:
         return None
@@ -66,6 +41,8 @@ def validate_constraints(schema: Dict[str, Any], df_columns: List[str]) -> None:
                 raise ConstraintError(f"{col}.regex invalid: {e}")
         if "unique" in c and not isinstance(c["unique"], bool):
             raise ConstraintError(f"{col}.unique must be boolean")
+        if "text" in c and not isinstance(c["text"], dict):
+            raise ConstraintError(f"{col}.text must be an object if provided")
     comp = schema.get("composite_unique", [])
     if not isinstance(comp, list):
         raise ConstraintError("composite_unique must be a list of string lists")

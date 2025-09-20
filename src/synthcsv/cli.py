@@ -32,7 +32,7 @@ def main():
             n_rows=args.rows,
             seed=args.seed,
             numeric_jitter=args.jitter,
-            unique_cols=[c for c in args.unique_cols.split(",") if c.strip()] or None,
+            unique_cols=[c for c in args.unique_cols.split(',') if c.strip()] or None,
             constraints_path=args.constraints,
         )
         print(f"Wrote synthetic CSV to {args.out}")

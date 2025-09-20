@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "synthcsv"
-version = "0.1.0"
-description = "Generate synthetic CSV data from a sample CSV by learning simple column-wise distributions and formats."
+version = "0.3.0"
+description = "Generate synthetic CSV data from a sample CSV with constraints and domain-agnostic free-text generation."
 readme = "README.md"
 requires-python = ">=3.9"
 authors = [{name="Your Name", email="you@example.com"}]

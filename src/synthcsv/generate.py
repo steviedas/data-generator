@@ -3,95 +3,13 @@ import pandas as pd
 import numpy as np
 import json
 import math
+import re
 from faker import Faker
 from dateutil import parser as dateparser
 from datetime import datetime, timedelta
 from .profile import profile_df
 from .constraints import load_constraints, validate_constraints, get_column_constraints, get_composite_uniques, get_mode
-import re
-
-def _enforce_numeric_range(s: pd.Series, rng_def: dict, mode: str = "clip"):
-    mn = rng_def.get("min", None); mx = rng_def.get("max", None)
-    if mn is None and mx is None:
-        return s
-    sv = pd.to_numeric(s, errors="coerce")
-    if mode == "clip":
-        if mn is not None:
-            sv = sv.where(sv.isna() | (sv >= mn), other=mn)
-        if mx is not None:
-            sv = sv.where(sv.isna() | (sv <= mx), other=mx)
-        # cast back
-        return sv.astype(s.dtype) if str(s.dtype).startswith(("Int", "Float")) else sv
-    else:  # resample not implemented here; fallback to clip
-        if mn is not None:
-            sv = sv.where(sv.isna() | (sv >= mn), other=mn)
-        if mx is not None:
-            sv = sv.where(sv.isna() | (sv <= mx), other=mx)
-        return sv
-
-def _enforce_regex(s: pd.Series, pattern: str, observed: pd.Series) -> pd.Series:
-    rx = re.compile(pattern)
-    out = s.copy()
-    mask_bad = s.notna() & (~s.astype(str).str.match(rx))
-    if not mask_bad.any():
-        return out
-    # Try to fix by sampling from observed strings that match
-    candidates = observed.dropna().astype(str)
-    candidates = candidates[candidates.str.match(rx)]
-    if len(candidates):
-        repl = candidates.sample(n=int(mask_bad.sum()), replace=True, random_state=123).tolist()
-        out.loc[mask_bad] = repl
-    else:
-        # If no matching observed, blank them as NA to avoid invalid synthetics
-        out.loc[mask_bad] = pd.NA
-    return out
-
-def _enforce_uniqueness(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
-    # Best-effort: make duplicates unique by slight mutation; for numbers add +1, strings add suffix
-    if not cols:
-        return df
-    seen = set()
-    for i in range(len(df)):
-        key = tuple(df.loc[i, c] for c in cols)
-        if key in seen:
-            for c in cols:
-                v = df.loc[i, c]
-                if pd.api.types.is_numeric_dtype(type(v)) or isinstance(v, (int, float, np.integer, np.floating)):
-                    if pd.isna(v):
-                        df.loc[i, c] = 0
-                    else:
-                        df.loc[i, c] = v + 1
-                elif isinstance(v, str):
-                    df.loc[i, c] = (v or "") + "_"
-                else:
-                    # fallback
-                    df.loc[i, c] = (str(v) if v is not pd.NA else "") + "_"
-            key = tuple(df.loc[i, c] for c in cols)
-        seen.add(key)
-    return df
-
-def _apply_constraints(df: pd.DataFrame, sample_df: pd.DataFrame, constraints: dict) -> pd.DataFrame:
-    if not constraints:
-        return df
-    # Column-level constraints
-    modes_numeric = get_mode(constraints, "numeric_range", "clip")
-    for col in df.columns:
-        cc = get_column_constraints(constraints, col)
-        if not cc:
-            continue
-        if "range" in cc:
-            df[col] = _enforce_numeric_range(df[col], cc["range"], mode=modes_numeric)
-        if "regex" in cc:
-            df[col] = _enforce_regex(df[col].astype("object"), cc["regex"], observed=sample_df[col].astype("object"))
-    # Column uniqueness
-    single_uniques = [c for c, spec in (constraints.get("columns", {}) or {}).items() if spec.get("unique")]
-    for col in single_uniques:
-        df = _enforce_uniqueness(df, [col])
-    # Composite uniqueness
-    for group in get_composite_uniques(constraints):
-        df = _enforce_uniqueness(df, group)
-    return df
-
+from .textgen_generic import build_markov_model, generate_text
 
 faker = Faker()
 
@@ -101,7 +19,6 @@ def _sample_missing(mask_prob: float, size: int, rng: np.random.Generator) -> np
     return rng.random(size) < mask_prob
 
 def _sample_numeric(col_prof: dict, size: int, rng: np.random.Generator, jitter_frac: float, observed: pd.Series):
-    # bootstrap + light jitter for floats; integers sample from observed values
     missing = _sample_missing(col_prof.get("null_frac", 0.0), size, rng)
     result = np.empty(size, dtype=float)
     obs_clean = pd.to_numeric(observed, errors="coerce").dropna()
@@ -115,7 +32,6 @@ def _sample_numeric(col_prof: dict, size: int, rng: np.random.Generator, jitter_
             if jitter_frac and std > 0:
                 noise = rng.normal(loc=0.0, scale=jitter_frac * std, size=size)
                 base = base + noise
-            # clamp to observed min/max
             minv = col_prof.get("min", None); maxv = col_prof.get("max", None)
             if minv is not None:
                 base = np.maximum(base, minv)
@@ -155,7 +71,6 @@ def _sample_date(col_prof: dict, size: int, rng: np.random.Generator, observed: 
     missing = _sample_missing(col_prof.get("null_frac", 0.0), size, rng)
     min_s = col_prof.get("min"); max_s = col_prof.get("max")
     if not min_s or not max_s:
-        # fallback: bootstrap observed parseable dates
         dts = pd.to_datetime(observed, errors="coerce", dayfirst=True).dropna()
         if len(dts) == 0:
             return pd.Series([pd.NaT]*size)
@@ -168,7 +83,6 @@ def _sample_date(col_prof: dict, size: int, rng: np.random.Generator, observed: 
         weekday_probs = weekday_probs / weekday_probs.sum()
         vals = []
         for _ in range(size):
-            # sample day offset until weekday matches prob
             while True:
                 off = int(rng.integers(0, span_days + 1))
                 d = min_dt + pd.Timedelta(days=off)
@@ -182,46 +96,45 @@ def _sample_date(col_prof: dict, size: int, rng: np.random.Generator, observed: 
     return vals
 
 def _rand_str_len(mean_len: float, min_len: int, max_len: int, rng: np.random.Generator) -> int:
-    # sample around mean within [min,max]
     if max_len <= 0:
         return 0
     sd = max(1.0, 0.25 * (max_len - min_len))
     v = int(round(rng.normal(loc=max(mean_len, min_len), scale=sd)))
     return max(min_len, min(max_len, v))
 
+def _sample_free_text(col_prof: dict, size: int, rng: np.random.Generator, observed: pd.Series, text_hints: dict | None):
+    order = 2
+    if text_hints and isinstance(text_hints.get("order", None), int):
+        order = max(1, min(4, int(text_hints["order"])))
+    obs = observed.dropna().astype(str)
+    if len(obs) == 0:
+        return _sample_string(col_prof, size, rng, observed=observed)
+    punct_counts = obs.str.count(r"[.!?;]")
+    avg_sentences = max(1, min(3, int(round((punct_counts.mean() or 0) + 1))))
+    sent_range = (1, avg_sentences)
+    model = build_markov_model(obs.tolist(), order=order)
+    lines = generate_text(size, model, seed=int(rng.integers(0, 10_000)), sentences_per_cell=sent_range)
+    s = pd.Series(lines, dtype="object")
+    missing = _sample_missing(col_prof.get("null_frac", 0.0), size, rng)
+    s[missing] = pd.NA
+    return s
+
 def _sample_string(col_prof: dict, size: int, rng: np.random.Generator, observed: pd.Series):
     missing = _sample_missing(col_prof.get("null_frac", 0.0), size, rng)
-    role = col_prof.get("role")
     min_len = int(col_prof.get("min_len", 1))
     max_len = int(col_prof.get("max_len", 16))
     mean_len = float(col_prof.get("mean_len", (min_len + max_len)/2))
     vals = []
-    if role == "email":
-        # use Faker domains & names
-        for _ in range(size):
-            vals.append(faker.email())
-    elif role == "phone":
-        for _ in range(size):
-            vals.append(faker.phone_number())
-    elif role == "person_name":
-        for _ in range(size):
-            vals.append(faker.name())
-    elif role == "postcode":
-        for _ in range(size):
-            vals.append(faker.postcode())
-    else:
-        # sample existing with 70% prob, otherwise synthesize by words to match length-ish
-        obs = observed.dropna().astype(str)
-        for _ in range(size):
-            if len(obs) and rng.random() < 0.7:
-                vals.append(obs.iloc[int(rng.integers(0, len(obs)))])
-
-            else:
-                target_len = _rand_str_len(mean_len, min_len, max_len, rng)
-                s = faker.sentence(nb_words=max(1, target_len // 6)).strip(".")
-                if len(s) < target_len:
-                    s += " " + faker.word()
-                vals.append(s[:target_len])
+    obs = observed.dropna().astype(str)
+    for _ in range(size):
+        if len(obs) and rng.random() < 0.7:
+            vals.append(obs.iloc[int(rng.integers(0, len(obs)))])
+        else:
+            target_len = _rand_str_len(mean_len, min_len, max_len, rng)
+            s = faker.sentence(nb_words=max(1, target_len // 6)).strip(".")
+            if len(s) < target_len:
+                s += " " + faker.word()
+            vals.append(s[:target_len])
     s = pd.Series(vals, dtype="object")
     s[missing] = pd.NA
     return s
@@ -233,15 +146,77 @@ def _ensure_uniqueness(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
     for i in range(len(df)):
         key = tuple(df.loc[i, c] for c in cols)
         if key in seen:
-            # mutate slightly
             for c in cols:
                 v = df.loc[i, c]
-                if pd.api.types.is_integer_dtype(type(v)) or isinstance(v, (int, float, np.integer, np.floating)):
-                    df.loc[i, c] = v + 1
+                if pd.api.types.is_numeric_dtype(type(v)) or isinstance(v, (int, float, np.integer, np.floating)):
+                    if pd.isna(v):
+                        df.loc[i, c] = 0
+                    else:
+                        df.loc[i, c] = v + 1
                 elif isinstance(v, str):
-                    df.loc[i, c] = v + "_"
+                    df.loc[i, c] = (v or "") + "_"
+                else:
+                    df.loc[i, c] = (str(v) if v is not pd.NA else "") + "_"
             key = tuple(df.loc[i, c] for c in cols)
         seen.add(key)
+    return df
+
+def _extract_text_hints(constraints: dict | None, col: str) -> dict | None:
+    if not constraints:
+        return None
+    cc = constraints.get("columns", {}).get(col, {})
+    return cc.get("text", None)
+
+def _enforce_numeric_range(s: pd.Series, rng_def: dict, mode: str = "clip"):
+    mn = rng_def.get("min", None); mx = rng_def.get("max", None)
+    if mn is None and mx is None:
+        return s
+    sv = pd.to_numeric(s, errors="coerce")
+    if mode == "clip":
+        if mn is not None:
+            sv = sv.where(sv.isna() | (sv >= mn), other=mn)
+        if mx is not None:
+            sv = sv.where(sv.isna() | (sv <= mx), other=mx)
+        return sv
+    else:
+        if mn is not None:
+            sv = sv.where(sv.isna() | (sv >= mn), other=mn)
+        if mx is not None:
+            sv = sv.where(sv.isna() | (sv <= mx), other=mx)
+        return sv
+
+def _enforce_regex(s: pd.Series, pattern: str, observed: pd.Series) -> pd.Series:
+    rx = re.compile(pattern)
+    out = s.copy().astype("object")
+    mask_bad = out.notna() & (~out.astype(str).str.match(rx))
+    if not mask_bad.any():
+        return out
+    candidates = observed.dropna().astype(str)
+    candidates = candidates[candidates.str.match(rx)]
+    if len(candidates):
+        repl = candidates.sample(n=int(mask_bad.sum()), replace=True, random_state=123).tolist()
+        out.loc[mask_bad] = repl
+    else:
+        out.loc[mask_bad] = pd.NA
+    return out
+
+def _apply_constraints(df: pd.DataFrame, sample_df: pd.DataFrame, constraints: dict) -> pd.DataFrame:
+    if not constraints:
+        return df
+    modes_numeric = get_mode(constraints, "numeric_range", "clip")
+    for col in df.columns:
+        cc = get_column_constraints(constraints, col)
+        if not cc:
+            continue
+        if "range" in cc:
+            df[col] = _enforce_numeric_range(df[col], cc["range"], mode=modes_numeric)
+        if "regex" in cc:
+            df[col] = _enforce_regex(df[col], cc["regex"], observed=sample_df[col])
+    single_uniques = [c for c, spec in (constraints.get("columns", {}) or {}).items() if spec.get("unique")]
+    for col in single_uniques:
+        df = _ensure_uniqueness(df, [col])
+    for group in get_composite_uniques(constraints):
+        df = _ensure_uniqueness(df, group)
     return df
 
 def synthesize(df: pd.DataFrame, n_rows: int, seed: int | None = None, numeric_jitter: float = 0.05, unique_cols: list[str] | None = None, constraints: dict | None = None) -> pd.DataFrame:
@@ -262,9 +237,13 @@ def synthesize(df: pd.DataFrame, n_rows: int, seed: int | None = None, numeric_j
         elif col_type == "date":
             out_cols[col] = _sample_date(col_prof, n_rows, rng, observed=s_obs)
         elif col_type == "string":
-            out_cols[col] = _sample_string(col_prof, n_rows, rng, observed=s_obs)
+            text_hints = _extract_text_hints(constraints, col) if constraints else None
+            mode_hint = (text_hints or {}).get("mode")
+            if (col_prof.get("role") == "free_text") or (mode_hint == "markov"):
+                out_cols[col] = _sample_free_text(col_prof, n_rows, rng, observed=s_obs, text_hints=text_hints)
+            else:
+                out_cols[col] = _sample_string(col_prof, n_rows, rng, observed=s_obs)
         else:
-            # unknown -> nulls
             out_cols[col] = pd.Series([pd.NA] * n_rows)
     out_df = pd.DataFrame(out_cols)
     if unique_cols:
