@@ -17,6 +17,7 @@ def main():
     p2.add_argument("--seed", type=int, default=None, help="Random seed")
     p2.add_argument("--jitter", type=float, default=0.05, help="Numeric jitter (0-1 fraction of std dev, 0 to disable)")
     p2.add_argument("--unique-cols", default="", help="Comma-separated column names to attempt uniqueness")
+    p2.add_argument("--constraints", default=None, help="Path to constraints JSON")
 
     args = parser.parse_args()
 
@@ -32,5 +33,6 @@ def main():
             seed=args.seed,
             numeric_jitter=args.jitter,
             unique_cols=[c for c in args.unique_cols.split(",") if c.strip()] or None,
+            constraints_path=args.constraints,
         )
         print(f"Wrote synthetic CSV to {args.out}")

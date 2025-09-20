@@ -42,3 +42,32 @@ synthcsv generate <csv> [-n ROWS] [-o out.csv] [--seed SEED] [--jitter NUMERIC_J
 
 ## License
 MIT
+
+## Constraint Language (ranges, regex, uniqueness)
+
+Provide a JSON file to constrain generated values:
+
+```json
+{
+  "columns": {
+    "id": { "unique": true, "range": { "min": 1 } },
+    "age": { "range": { "min": 0, "max": 120 } },
+    "email": { "unique": true, "regex": "^[^@\s]+@[^@\s]+\.[^@\s]+$" },
+    "postcode": { "regex": "^[A-Z]{1,2}\\d[A-Z\\d]?\\s*\\d[A-Z]{2}$" }
+  },
+  "composite_unique": [["first_name", "last_name", "dob"]],
+  "modes": { "numeric_range": "clip" }
+}
+```
+
+- **range**: numeric min/max; values outside will be **clipped** (or set `"modes.numeric_range": "resample"` in future).
+- **regex**: enforce a pattern on string columns. If a value doesn’t match, the generator **resamples** from observed values that do; if none exist, it sets `NA` (so you can detect issues).
+- **unique**: ensure column uniqueness. Best‑effort mutation if duplicates arise (numbers `+1`, strings suffixed with `_`).  
+- **composite_unique**: ensure uniqueness across a **tuple of columns**.
+
+### CLI
+
+```bash
+synthcsv generate sample.csv -n 5000 -o out.csv \  --constraints constraints.json \  --unique-cols id  # optional: generator-level uniqueness
+```
+

@@ -8,6 +8,91 @@ from faker import Faker
 from dateutil import parser as dateparser
 from datetime import datetime, timedelta
 from .profile import profile_df
+from .constraints import load_constraints, validate_constraints, get_column_constraints, get_composite_uniques, get_mode
+import re
+
+def _enforce_numeric_range(s: pd.Series, rng_def: dict, mode: str = "clip"):
+    mn = rng_def.get("min", None); mx = rng_def.get("max", None)
+    if mn is None and mx is None:
+        return s
+    sv = pd.to_numeric(s, errors="coerce")
+    if mode == "clip":
+        if mn is not None:
+            sv = sv.where(sv.isna() | (sv >= mn), other=mn)
+        if mx is not None:
+            sv = sv.where(sv.isna() | (sv <= mx), other=mx)
+        # cast back
+        return sv.astype(s.dtype) if str(s.dtype).startswith(("Int", "Float")) else sv
+    else:  # resample not implemented here; fallback to clip
+        if mn is not None:
+            sv = sv.where(sv.isna() | (sv >= mn), other=mn)
+        if mx is not None:
+            sv = sv.where(sv.isna() | (sv <= mx), other=mx)
+        return sv
+
+def _enforce_regex(s: pd.Series, pattern: str, observed: pd.Series) -> pd.Series:
+    rx = re.compile(pattern)
+    out = s.copy()
+    mask_bad = s.notna() & (~s.astype(str).str.match(rx))
+    if not mask_bad.any():
+        return out
+    # Try to fix by sampling from observed strings that match
+    candidates = observed.dropna().astype(str)
+    candidates = candidates[candidates.str.match(rx)]
+    if len(candidates):
+        repl = candidates.sample(n=int(mask_bad.sum()), replace=True, random_state=123).tolist()
+        out.loc[mask_bad] = repl
+    else:
+        # If no matching observed, blank them as NA to avoid invalid synthetics
+        out.loc[mask_bad] = pd.NA
+    return out
+
+def _enforce_uniqueness(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
+    # Best-effort: make duplicates unique by slight mutation; for numbers add +1, strings add suffix
+    if not cols:
+        return df
+    seen = set()
+    for i in range(len(df)):
+        key = tuple(df.loc[i, c] for c in cols)
+        if key in seen:
+            for c in cols:
+                v = df.loc[i, c]
+                if pd.api.types.is_numeric_dtype(type(v)) or isinstance(v, (int, float, np.integer, np.floating)):
+                    if pd.isna(v):
+                        df.loc[i, c] = 0
+                    else:
+                        df.loc[i, c] = v + 1
+                elif isinstance(v, str):
+                    df.loc[i, c] = (v or "") + "_"
+                else:
+                    # fallback
+                    df.loc[i, c] = (str(v) if v is not pd.NA else "") + "_"
+            key = tuple(df.loc[i, c] for c in cols)
+        seen.add(key)
+    return df
+
+def _apply_constraints(df: pd.DataFrame, sample_df: pd.DataFrame, constraints: dict) -> pd.DataFrame:
+    if not constraints:
+        return df
+    # Column-level constraints
+    modes_numeric = get_mode(constraints, "numeric_range", "clip")
+    for col in df.columns:
+        cc = get_column_constraints(constraints, col)
+        if not cc:
+            continue
+        if "range" in cc:
+            df[col] = _enforce_numeric_range(df[col], cc["range"], mode=modes_numeric)
+        if "regex" in cc:
+            df[col] = _enforce_regex(df[col].astype("object"), cc["regex"], observed=sample_df[col].astype("object"))
+    # Column uniqueness
+    single_uniques = [c for c, spec in (constraints.get("columns", {}) or {}).items() if spec.get("unique")]
+    for col in single_uniques:
+        df = _enforce_uniqueness(df, [col])
+    # Composite uniqueness
+    for group in get_composite_uniques(constraints):
+        df = _enforce_uniqueness(df, group)
+    return df
+
 
 faker = Faker()
 
@@ -160,7 +245,7 @@ def _ensure_uniqueness(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
         seen.add(key)
     return df
 
-def synthesize(df: pd.DataFrame, n_rows: int, seed: int | None = None, numeric_jitter: float = 0.05, unique_cols: list[str] | None = None) -> pd.DataFrame:
+def synthesize(df: pd.DataFrame, n_rows: int, seed: int | None = None, numeric_jitter: float = 0.05, unique_cols: list[str] | None = None, constraints: dict | None = None) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
     prof = profile_df(df)
     out_cols = {}
@@ -185,9 +270,14 @@ def synthesize(df: pd.DataFrame, n_rows: int, seed: int | None = None, numeric_j
     out_df = pd.DataFrame(out_cols)
     if unique_cols:
         out_df = _ensure_uniqueness(out_df, unique_cols)
+    if constraints:
+        out_df = _apply_constraints(out_df, df, constraints)
     return out_df
 
-def generate_csv(sample_csv: str, out_csv: str, n_rows: int = 1000, seed: int | None = None, numeric_jitter: float = 0.05, unique_cols: list[str] | None = None):
+def generate_csv(sample_csv: str, out_csv: str, n_rows: int = 1000, seed: int | None = None, numeric_jitter: float = 0.05, unique_cols: list[str] | None = None, constraints_path: str | None = None):
     df = pd.read_csv(sample_csv)
-    out = synthesize(df, n_rows=n_rows, seed=seed, numeric_jitter=numeric_jitter, unique_cols=unique_cols)
+    constraints = load_constraints(constraints_path) if constraints_path else None
+    if constraints is not None:
+        validate_constraints(constraints, list(df.columns))
+    out = synthesize(df, n_rows=n_rows, seed=seed, numeric_jitter=numeric_jitter, unique_cols=unique_cols, constraints=constraints)
     out.to_csv(out_csv, index=False)
