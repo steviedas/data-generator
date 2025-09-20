@@ -1,4 +1,3 @@
-\
 import pandas as pd
 from synthcsv.generate import synthesize
 
